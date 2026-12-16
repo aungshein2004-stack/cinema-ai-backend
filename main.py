@@ -14,6 +14,7 @@ from pydantic import BaseModel
 from youtube_transcript_api import YouTubeTranscriptApi
 from google import genai
 import edge_tts
+from gtts import gTTS
 
 app = FastAPI(title="Cinema AI Studio PRO+ Backend")
 
@@ -112,6 +113,44 @@ def check_ffmpeg() -> bool:
         return True
     except Exception:
         return False
+
+
+def get_audio_duration(audio_path: Path) -> float:
+    try:
+        probe = subprocess.run([
+            "ffprobe", "-v", "error", "-show_entries", "format=duration",
+            "-of", "default=noprint_wrappers=1:nokey=1", str(audio_path)
+        ], capture_output=True, text=True, check=True)
+        return max(2.0, float(probe.stdout.strip()))
+    except Exception:
+        return 4.0
+
+
+async def synthesize_voice(text: str, language: str, voice_style: str, out_path: Path):
+    clean_text = (text or "").strip() or "Scene"
+    voice_name = VOICE_MAP.get((language, voice_style), "my-MM-ThihaNeural")
+
+    try:
+        comm = edge_tts.Communicate(clean_text, voice_name)
+        await comm.save(str(out_path))
+        if out_path.exists() and out_path.stat().st_size > 1000:
+            return
+    except Exception:
+        pass
+
+    try:
+        gtts_lang = {"my": "my", "en": "en", "th": "th"}.get(language, "en")
+        tts = gTTS(text=clean_text, lang=gtts_lang)
+        tts.save(str(out_path))
+        if out_path.exists() and out_path.stat().st_size > 1000:
+            return
+    except Exception:
+        pass
+
+    subprocess.run([
+        "ffmpeg", "-y", "-f", "lavfi", "-i", "anullsrc=r=44100:cl=mono",
+        "-t", "4", "-q:a", "9", "-acodec", "libmp3lame", str(out_path)
+    ], check=True)
 
 
 def generate_3_thumbnails(analysis_id: str, thumb_prompts: List[str]) -> List[dict]:
@@ -346,7 +385,6 @@ async def run_video_pipeline(job_id: str, req: GenerateVideoRequest):
     job_dir.mkdir(parents=True, exist_ok=True)
     try:
         JOBS[job_id] = {"status": "processing", "stage": "Generating AI Voiceover & Original 3D Scenes...", "progress": 15}
-        voice_name = VOICE_MAP.get((req.language, req.voice), "my-MM-ThihaNeural")
 
         logo_path = None
         if req.watermark.logo_base64 and "," in req.watermark.logo_base64:
@@ -362,14 +400,8 @@ async def run_video_pipeline(job_id: str, req: GenerateVideoRequest):
             JOBS[job_id]["progress"] = 15 + int((idx / max(total, 1)) * 45)
 
             audio_path = job_dir / f"voice_{idx}.mp3"
-            comm = edge_tts.Communicate(sc.narration, voice_name)
-            await comm.save(str(audio_path))
-
-            probe = subprocess.run([
-                "ffprobe", "-v", "error", "-show_entries", "format=duration",
-                "-of", "default=noprint_wrappers=1:nokey=1", str(audio_path)
-            ], capture_output=True, text=True, check=True)
-            dur = max(2.0, float(probe.stdout.strip()))
+            await synthesize_voice(sc.narration, req.language, req.voice, audio_path)
+            dur = get_audio_duration(audio_path)
 
             img_path = job_dir / f"scene_{idx}.png"
             generated_img = False
